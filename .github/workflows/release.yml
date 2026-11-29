@@ -1,0 +1,147 @@
+name: Build & Release PatDrop
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Installer (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build PatDrop with PyInstaller
+        run: |
+          python -m PyInstaller --noconfirm --clean --windowed --name PatDrop --icon patdrop.ico `
+            --collect-all customtkinter `
+            --collect-all tkinterdnd2 `
+            --collect-all qrcode `
+            --collect-all zeroconf `
+            --collect-all curl_cffi `
+            --collect-submodules yt_dlp `
+            --collect-all yt_dlp_ejs `
+            --collect-all imageio_ffmpeg `
+            --hidden-import pystray._win32 `
+            patdrop.py
+
+      - name: Compile Inno Setup installer
+        shell: powershell
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          New-Item -ItemType Directory -Force -Path installer | Out-Null
+          & $iscc /Oinstaller installer.iss
+          Get-Item installer\PatDrop-Setup.exe
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PatDrop-Windows
+          path: installer/PatDrop-Setup.exe
+
+  build-macos:
+    name: Build macOS Disk Image (.dmg)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Python 3.11 with Tcl/Tk via Homebrew
+        run: |
+          brew install python@3.11 python-tk@3.11
+          PYTHON_BIN="$(brew --prefix python@3.11)/bin/python3.11"
+          echo "PYTHON_BIN=$PYTHON_BIN" >> $GITHUB_ENV
+          "$PYTHON_BIN" -c "import tkinter; print('Tkinter OK:', tkinter.TkVersion)"
+
+      - name: Install dependencies
+        run: |
+          "$PYTHON_BIN" -m venv .venv
+          source .venv/bin/activate
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Generate macOS .icns icon from assets/logo.png
+        run: |
+          mkdir -p patdrop.iconset
+          sips -z 16 16     assets/logo.png --out patdrop.iconset/icon_16x16.png
+          sips -z 32 32     assets/logo.png --out patdrop.iconset/icon_16x16@2x.png
+          sips -z 32 32     assets/logo.png --out patdrop.iconset/icon_32x32.png
+          sips -z 64 64     assets/logo.png --out patdrop.iconset/icon_32x32@2x.png
+          sips -z 128 128   assets/logo.png --out patdrop.iconset/icon_128x128.png
+          sips -z 256 256   assets/logo.png --out patdrop.iconset/icon_128x128@2x.png
+          sips -z 256 256   assets/logo.png --out patdrop.iconset/icon_256x256.png
+          sips -z 512 512   assets/logo.png --out patdrop.iconset/icon_256x256@2x.png
+          sips -z 512 512   assets/logo.png --out patdrop.iconset/icon_512x512.png
+          iconutil -c icns patdrop.iconset -o patdrop.icns
+          ls -lh patdrop.icns
+
+      - name: Build PatDrop.app with PyInstaller
+        run: |
+          source .venv/bin/activate
+          python -m PyInstaller --noconfirm --clean --windowed --name PatDrop --icon patdrop.icns \
+            --osx-bundle-identifier com.patdrop.app \
+            --collect-all customtkinter \
+            --collect-all tkinterdnd2 \
+            --collect-all qrcode \
+            --collect-all zeroconf \
+            --collect-all curl_cffi \
+            --collect-submodules yt_dlp \
+            --collect-all yt_dlp_ejs \
+            --collect-all imageio_ffmpeg \
+            --hidden-import pystray._darwin \
+            patdrop.py
+
+      - name: Create PatDrop-macOS.dmg
+        run: |
+          mkdir -p dmg_stage
+          cp -R dist/PatDrop.app dmg_stage/
+          ln -s /Applications dmg_stage/Applications
+          hdiutil create -volname "PatDrop" -srcfolder dmg_stage -ov -format UDZO PatDrop-macOS.dmg
+          ls -lh PatDrop-macOS.dmg
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PatDrop-macOS
+          path: PatDrop-macOS.dmg
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: List release assets
+        run: find artifacts -type f -exec ls -lh {} +
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/PatDrop-Windows/PatDrop-Setup.exe
+            artifacts/PatDrop-macOS/PatDrop-macOS.dmg
